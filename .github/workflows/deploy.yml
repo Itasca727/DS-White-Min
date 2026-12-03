@@ -1,0 +1,408 @@
+# Only the original WHITE + two requested features. No Pro codebase is built.
+name: Deploy WHITE Min to GitHub Pages
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout pinned original WHITE
+        uses: actions/checkout@v4
+        with:
+          repository: christinemal721-spec/DS-WHITE
+          ref: 953d2ff0b7e1d3e0c0bee0a6ab1a1937da081ac0
+          path: base
+          persist-credentials: false
+      - name: Apply context estimate, favorites and Min branding
+        run: |
+          cat > /tmp/white-patch.py <<'PY_PATCH'
+          from pathlib import Path
+          import sys
+          root=Path(sys.argv[1] if len(sys.argv)>1 else '.')
+          
+          def edit(path, old, new):
+              p=root/path
+              s=p.read_text(encoding='utf-8')
+              if s.count(old)!=1: raise RuntimeError(f'{path}: expected exactly one anchor, got {s.count(old)}: {old[:90]}')
+              p.write_text(s.replace(old,new,1),encoding='utf-8')
+          
+          def add(path,s):
+              p=root/path
+              if p.exists(): raise RuntimeError(f'Unexpected existing file: {path}')
+              p.parent.mkdir(parents=True,exist_ok=True)
+              p.write_text(s.strip()+'\n',encoding='utf-8')
+          
+          # Only the estimation and reply-favorites features are added. Upstream compression
+          # rules, request construction, settings, database and original PWA artwork are retained; MIN is a branding-only addition.
+          add('src/services/api/contextEstimate.ts',r'''
+          import type { CreateMessageRequest, MessageUsage } from './types.js'
+          import type { FileAttachment } from '../chat/types.js'
+          
+          // Local estimate inspired by the Pro requestBudget/windowBudget implementation.
+          // This is not an official tokenizer; no network calls are performed here.
+          export const estimateTextTokens = (text: string): number => {
+            let n = 0
+            for (const c of text || '') {
+              const x = c.codePointAt(0)!
+              if ((x >= 0x3400 && x <= 0x9fff) || (x >= 0x20000 && x <= 0x323af)) n += 60
+              else if (x < 128) n += ((x >= 65 && x <= 90) || (x >= 97 && x <= 122)) ? 30 : (x >= 48 && x <= 57) ? 40 : x <= 32 ? 25 : 50
+              else n += x >= 0x1f000 ? 200 : 80
+            }
+            return Math.ceil(n / 100)
+          }
+          export const WINDOW = 1_000_000
+          export const RESERVE = 96_000
+          const documentAllowance = (f?: FileAttachment) => {
+            if (!f || !Number.isFinite(f.size) || f.size <= 0) return 32768
+            const text = /^text\//i.test(f.mimeType) || /\.(txt|md|csv|json|xml|html|log|ts|py|js)$/i.test(f.name)
+            return Math.max(8192, Math.ceil(f.size / (text ? 1 : 4)))
+          }
+          export const measure = (body: CreateMessageRequest, files: FileAttachment[] = []) => {
+            const byId = new Map(files.map(f => [f.serverId, f]))
+            const system = estimateTextTokens(body.system), tools = estimateTextTokens(JSON.stringify(body.tools))
+            let conversation = 0, reminders = 0, protocol = 16, opaque = 0, images = 0, documents = 0, webpages = 0, unknown = 0
+            let han = 0, latin = 0, other = 0, examined = 0
+            const sample = (text: string) => { for (const c of text.slice(0, Math.min(4000, Math.max(0, 32000 - examined)))) { examined++; if (/\p{Script=Han}/u.test(c)) han++; else if (/[a-z]/i.test(c)) latin++; else other++ } }
+            sample(body.system)
+            for (const m of body.messages) {
+              protocol += 6
+              if (typeof m.content === 'string') {
+                sample(m.content)
+                if (m.role === 'latest_reminder') reminders += estimateTextTokens(m.content)
+                else conversation += estimateTextTokens(m.content)
+                continue
+              }
+              for (const b of m.content) {
+                protocol += 4
+                if (b.type === 'text') { conversation += estimateTextTokens(b.text); sample(b.text) }
+                else if (b.type === 'thinking') { conversation += estimateTextTokens(b.thinking); sample(b.thinking) }
+                else if (b.type === 'image') { images++; opaque += 1024 }
+                else if (b.type === 'document') { documents++; unknown++; opaque += documentAllowance(byId.get(b.source.file_id)) }
+                else if (b.type === 'server_tool_use') conversation += estimateTextTokens(JSON.stringify(b.input))
+                else if (b.type === 'web_fetch_tool_result' && b.kind === 'read_link' && b.content.type === 'web_fetch_result') { webpages++; unknown++; opaque += Math.max(8192, Math.ceil((b.signature?.length ?? 0) * .75 / 2)) }
+                else { unknown++; opaque += 8192 }
+              }
+            }
+            const textClass = han > latin * 1.5 ? 'han' : latin > han * 1.5 ? 'latin' : other > han + latin ? 'symbols' : 'mixed'
+            const group = JSON.stringify([body.model, body.thinking.type, body.tools.map(t => t.name), body.safety_check.level, textClass])
+            return { visible: conversation + system + reminders + tools + protocol, conversation, system, reminders, tools, protocol, opaque, images, documents, webpages, unknown, group, title: body.title?.enabled === true }
+          }
+          type Sample = { scope: string; group: string; factor: number }
+          const KEY = 'white:min:context-estimate-samples:v1'
+          const load = (): Sample[] => { try { const rows: unknown = JSON.parse(localStorage.getItem(KEY) || '[]'); return Array.isArray(rows) ? rows.filter((x): x is Sample => x && typeof x.scope === 'string' && typeof x.group === 'string' && Number.isFinite(x.factor) && x.factor >= .25 && x.factor <= 4) : [] } catch { return [] } }
+          const median = (values: number[]) => { const s = [...values].sort((a,b)=>a-b); return s.length ? (s[Math.floor((s.length-1)/2)]! + s[Math.ceil((s.length-1)/2)]!)/2 : 1 }
+          export const inputCount = (usage?: MessageUsage) => {
+            if (!usage) return undefined
+            const counts = [usage.input_tokens, usage.cache_creation_input_tokens, usage.cache_read_input_tokens]
+            return counts.every(x => Number.isFinite(x) && x >= 0) ? counts.reduce((a,b)=>a+b,0) : undefined
+          }
+          // Only first-inference usage from successful, simple requests is used to calibrate.
+          // Store numeric ratios and scope only; no message content, keys, file IDs or URLs.
+          export const recordEstimate = (scope: string, body: CreateMessageRequest, usage?: MessageUsage) => {
+            try {
+              const b = measure(body), actual = inputCount(usage)
+              if (b.title || b.opaque || b.visible < 256 || !actual) return
+              const factor = actual / b.visible
+              if (factor < .25 || factor > 4) return
+              localStorage.setItem(KEY, JSON.stringify([{ scope, group: b.group, factor }, ...load()].slice(0, 300)))
+            } catch { /* estimating must never interrupt chat */ }
+          }
+          export const assess = (b: ReturnType<typeof measure>, scope: string) => {
+            const samples = load().filter(x => x.scope === scope && x.group === b.group).slice(0,20).map(x=>x.factor)
+            const calibrated = samples.length >= 3, factor = calibrated ? median(samples) : 1
+            const highFactor = calibrated ? Math.max(1.10, factor*1.08, ...samples.slice(0,10)) : 1.25
+            const estimated = Math.ceil(b.visible*factor + b.opaque)
+            const high = Math.max(estimated, Math.ceil(b.visible*highFactor + b.opaque*1.15))
+            return { estimated, high, remaining: Math.max(0, WINDOW - RESERVE - high), factor, samples: samples.length, calibrated }
+          }
+          ''')
+          # Make the exact original request constants available to the read-only preview.
+          store='src/services/chat/store.ts'
+          edit(store,"import { ApiError, streamMessage } from '../api/client.js'", "import { ApiError, streamMessage } from '../api/client.js'\nimport { recordEstimate } from '../api/contextEstimate.js'")
+          for name in ['MODEL','SYSTEM_PROMPT','SAFETY_CHECK','serverTools']:
+              edit(store,'const '+name, 'export const '+name)
+          edit(store,'''        const events = streamMessage(
+                    useSettings.getState().apiKey ?? '',
+                    {
+                      model: initial.model ?? MODEL,
+                      system: [SYSTEM_PROMPT, compactionText, built.system].filter(Boolean).join('\\n\\n'),
+                      messages: built.messages,
+                      thinking: { type: initial.thinking ? 'enabled' : 'disabled' },
+                      safety_check: SAFETY_CHECK,
+                      tools: serverTools(initial.search ?? false),
+                      ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
+                    },
+                    controller.signal
+                  )''','''        const requestBody: CreateMessageRequest = {
+                    model: initial.model ?? MODEL,
+                    system: [SYSTEM_PROMPT, compactionText, built.system].filter(Boolean).join('\\n\\n'),
+                    messages: built.messages,
+                    thinking: { type: initial.thinking ? 'enabled' : 'disabled' },
+                    safety_check: SAFETY_CHECK,
+                    tools: serverTools(initial.search ?? false),
+                    ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
+                  }
+                  const events = streamMessage(useSettings.getState().apiKey ?? '', requestBody, controller.signal)
+                  let firstUsage: AssistantMessage['usage']''')
+          edit(store,"        for await (const event of events) {\n          receivedContent ||=", "        for await (const event of events) {\n          if (event.type === 'message_start' && !firstUsage) firstUsage = event.message.usage\n          if (event.type === 'message_stop' && !controller.signal.aborted && reply.stopReason !== 'refusal') recordEstimate(sessionId, requestBody, firstUsage)\n          receivedContent ||=")
+          add('src/components/session/ContextEstimate.tsx',r'''
+          import { useMemo } from 'react'
+          import { assess, inputCount, measure, RESERVE, WINDOW } from '../../services/api/contextEstimate.js'
+          import type { CreateMessageRequest } from '../../services/api/types.js'
+          import { getVisibleMessages } from '../../services/chat/branches.js'
+          import { buildRequestMessages } from '../../services/chat/context.js'
+          import { validCompaction, withoutCompacted, compactionSystem } from '../../services/chat/compaction.js'
+          import { EMPTY_DRAFT, useDrafts } from '../../services/chat/drafts.js'
+          import { createLatestReminder } from '../../services/chat/latestReminder.js'
+          import { MODEL, SYSTEM_PROMPT, SAFETY_CHECK, serverTools } from '../../services/chat/store.js'
+          import type { FileAttachment, Session, UserMessage } from '../../services/chat/types.js'
+          import { useSettings } from '../../services/settings.js'
+          import styles from './ContextPanel.module.css'
+          const fmt = (n:number) => Math.round(n).toLocaleString('en-US')
+          export const ContextEstimate = ({session, included, compressed, excluded}: {session:Session; included:number; compressed:number; excluded:number}) => {
+            const settings = useSettings()
+            const draft = useDrafts(s => s.drafts.get(session.id) ?? EMPTY_DRAFT)
+            const data = useMemo(() => {
+              const path = getVisibleMessages(session)
+              const compaction = settings.autoCompact ? validCompaction(session, path) : undefined
+              const history = withoutCompacted(path, compaction)
+              // Draft files are represented by local-only IDs. The preview is never sent.
+              const files: FileAttachment[] = draft.attachments.map(a => ({id:a.id,serverId:'preview:'+a.id,name:a.file.name,size:a.file.size,mimeType:a.file.type,isImage:a.isImage}))
+              const question: UserMessage = {id:'preview',role:'user',createdAt:Date.now(),content:draft.text.trim(),files}
+              const built = buildRequestMessages(history, question, undefined, settings.thinking, createLatestReminder(settings), session)
+              const body: CreateMessageRequest = {model:MODEL, system:[SYSTEM_PROMPT,compactionSystem(compaction),built.system].filter(Boolean).join('\n\n'), messages:built.messages, thinking:{type:settings.thinking?'enabled':'disabled'}, tools:serverTools(settings.search), safety_check:SAFETY_CHECK}
+              const budget = measure(body,[...history.flatMap(m=>m.role==='user'?m.files:[]),...files])
+              const estimate = assess(budget,session.id)
+              const last = [...path].reverse().find(m=>m.role==='assistant'&&m.status==='done'&&m.usage)
+              const usage = last?.role==='assistant'?last.usage:undefined
+              return {budget,estimate,usage}
+            },[session,draft,settings])
+            const {budget:b,estimate:e,usage}=data
+            const actual=inputCount(usage), ratio=e.estimated/WINDOW
+            const level=e.high+RESERVE>WINDOW?'danger':ratio>.7?'warn':'normal'
+            const metric=(label:string,value:string|number)=><div key={label} style={{display:'flex',justifyContent:'space-between',gap:12,padding:'4px 0'}}><span>{label}</span><strong>{value}</strong></div>
+            return <section className={styles.card}>
+              <div className={styles.label}>下一轮输入预估</div>
+              <div className={styles.big}><span className={styles.bigNumber}>{fmt(e.estimated)}</span><span className={styles.bigUnit}>tokens</span></div>
+              <div className={styles.meter}><div className={styles.meterFill+' '+styles['meter_'+level as 'meter_normal'|'meter_warn'|'meter_danger']} style={{width:`${Math.min(100,Math.max(1.5,ratio*100))}%`}}/></div>
+              <div className={styles.meterLegend}><span>已用 {(ratio*100).toFixed(1)}%</span><span>1M</span></div>
+              <div className={styles.tags}><span className={styles.tag}>原文 {Math.max(0,included-compressed)} 轮</span><span className={styles.tag}>压缩 {compressed} 轮</span><span className={styles.tag}>排除 {excluded} 轮</span></div>
+              <div className={styles.divider}/>
+              <div className={styles.label}>上次真实请求（累计计费）</div>
+              {metric('计费输入',actual===undefined?'—':fmt(actual))}{metric('缓存命中',usage?fmt(usage.cache_read_input_tokens):'—')}{metric('命中率',usage&&actual?`${(usage.cache_read_input_tokens/actual*100).toFixed(1)}%`:'—')}
+              <div className={styles.divider}/><div className={styles.label}>窗口风险 · {level==='danger'?'接近上限':level==='warn'?'注意':'正常'}</div>
+              {metric('保守预算',fmt(e.high))}{metric('输出预留',fmt(RESERVE))}{metric('预计剩余',fmt(e.remaining))}
+              <details><summary style={{cursor:'pointer',paddingTop:8}}>用量明细</summary>
+                {metric('对话原文',fmt(b.conversation))}{metric('系统 / 摘要',fmt(b.system))}{metric('提醒',fmt(b.reminders))}{metric('工具 / 协议',fmt(b.tools+b.protocol))}{metric('附件 / 网页估算',fmt(b.opaque))}{metric('图片 / 文档 / 网页',`${b.images} / ${b.documents} / ${b.webpages}`)}{metric('校准样本',e.samples)}{metric('校准系数',e.calibrated?e.factor.toFixed(3):'未校准')}
+                <small>本地预估，并非官方 tokenizer。附件、网页及尚未执行的自动压缩可能改变实际用量；输出预留是预算策略。不会为预估发送 API 请求。</small>
+              </details>
+            </section>
+          }
+          ''')
+          cp='src/components/session/ContextPanel.tsx'
+          edit(cp,'import { buildSummary, estimateTokens } from "../../services/chat/context.js";', 'import { buildSummary } from "../../services/chat/context.js";\nimport { estimateTextTokens as estimateTokens } from "../../services/api/contextEstimate.js";\nimport { ContextEstimate } from "./ContextEstimate.js";')
+          edit(cp,'/** 上下文窗口上限（DeepSeek 1M） */\nconst WINDOW = 1_000_000;\n','')
+          edit(cp,'    const liveTotal = live.reduce((sum, round) => sum + roundTokens(round), 0);\n    const memory = compaction ? estimateTokens(compaction.text) : 0;\n','')
+          edit(cp,'      sent: liveTotal - before + after + memory,\n','')
+          edit(cp,'  const { before, after, sent, manualIds } = stats;\n  const ratio = sent / WINDOW;\n  const level = ratio > 0.9 ? "danger" : ratio > 0.7 ? "warn" : "normal";','  const { before, after, manualIds } = stats;')
+          p=root/cp;s=p.read_text(); start=s.index('          {/* 用量：这次大概要发多少 */}'); end=s.index('          {/* 压缩早期对话 */}',start);s=s[:start]+'''          <ContextEstimate session={session} included={stats.includedCount} compressed={compressedCount} excluded={rounds.length - stats.includedCount} />
+          
+          '''+s[end:];p.write_text(s)
+          # Favorites: compatible JSON format with Pro, independent of Pro's privacy/memory libraries.
+          add('src/services/favorites.ts',r'''
+          import { create } from 'zustand'
+          export type Favorite = { sessionId: string; messageId: string; title: string; text: string; savedAt: number }
+          const KEY = 'white:min:reply-favorites:v1'
+          const valid = (x: any): x is Favorite => !!x && typeof x.sessionId === 'string' && typeof x.messageId === 'string' && typeof x.title === 'string' && typeof x.text === 'string' && Number.isFinite(x.savedAt)
+          const load = (): Favorite[] => { try { const rows = JSON.parse(localStorage.getItem(KEY) || '[]'); return Array.isArray(rows) ? rows.filter(valid) : [] } catch { return [] } }
+          export const useFavorites = create<{items:Favorite[]}>(()=>({items:load()}))
+          const commit = (items: Favorite[]) => {localStorage.setItem(KEY,JSON.stringify(items));useFavorites.setState({items})}
+          export const removeFavorite = (sessionId:string,messageId:string) => commit(useFavorites.getState().items.filter(x=>x.sessionId!==sessionId||x.messageId!==messageId))
+          export const toggleFavorite = (sessionId:string,messageId:string,title:string,text:string) => {
+            const items=useFavorites.getState().items
+            if(items.some(x=>x.sessionId===sessionId&&x.messageId===messageId)){removeFavorite(sessionId,messageId);return false}
+            if(!text.trim())return false
+            commit([{sessionId,messageId,title,text,savedAt:Date.now()},...items]);return true
+          }
+          export const exportFavorites=()=>JSON.stringify({version:1,items:useFavorites.getState().items},null,2)
+          export const importFavorites=(raw:string)=>{
+            const data=JSON.parse(raw);if(data?.version!==1||!Array.isArray(data.items)||!data.items.every(valid))throw new Error('收藏文件格式无效')
+            const items=[...useFavorites.getState().items],seen=new Set(items.map(x=>JSON.stringify([x.sessionId,x.messageId])))
+            for(const x of data.items as Favorite[]){const key=JSON.stringify([x.sessionId,x.messageId]);if(!seen.has(key)){seen.add(key);items.push({sessionId:x.sessionId,messageId:x.messageId,title:x.title,text:x.text,savedAt:x.savedAt})}}
+            commit(items.sort((a,b)=>b.savedAt-a.savedAt))
+          }
+          ''')
+          # Reuse the original jump target and branch version mechanisms, including non-visible branches.
+          edit(store,'/** 对话列表定位完成（或放弃）后清掉 */',r'''/** 收藏定位：加载原会话，恢复被收藏回复所在分支，不删除任何消息。 */
+          export const openFavoriteAt = async (id: string, messageId: string) => {
+            if (get().importingHistory || deletingSessions.has(id) || getStreamController(id)) throw new Error('当前会话暂时无法跳转')
+            if (!get().sessions.some(s=>s.id===id)) throw new Error('原会话不在当前设备')
+            await ensureSessionLoaded(id)
+            if (get().importingHistory || deletingSessions.has(id) || getStreamController(id)) throw new Error('当前会话暂时无法跳转')
+            const original = getSession(id)
+            if (!original) throw new Error('无法加载原会话')
+            const session = normalizeSession(original), byId = new Map(session.messages.map(m=>[m.id,m]))
+            const target=byId.get(messageId)
+            if (!target || target.role!=='assistant') throw new Error('原回复已不存在，仍可查看收藏内容')
+            const path: Message[] = [], seen=new Set<string>()
+            let node: Message|undefined=target
+            while(node){if(seen.has(node.id))throw new Error('原会话分支异常');seen.add(node.id);path.unshift(node);if(node.parentId==null)break;node=byId.get(node.parentId);if(!node)throw new Error('原会话分支不完整')}
+            let next=session
+            for(const m of path){if(!getVisibleMessages(next).some(x=>x.id===m.id))next=selectVersion(next,m.id)}
+            if(!getVisibleMessages(next).some(x=>x.id===messageId))throw new Error('无法恢复原回复分支')
+            if(next!==original){updateSession(id,()=>next);persist(id)}
+            openSessionAt(id,messageId)
+          }
+          
+          /** 对话列表定位完成（或放弃）后清掉 */''')
+          add('src/components/session/FavoritesDialog.tsx',r'''
+          import { useRef, useState } from 'react'
+          import { openFavoriteAt, useChatStore } from '../../services/chat/store.js'
+          import { exportFavorites, importFavorites, removeFavorite, useFavorites, type Favorite } from '../../services/favorites.js'
+          import { saveFile } from '../../utils/saveFile.js'
+          import { Modal } from '../base/Modal.js'
+          import { Button } from '../base/Button.js'
+          export const FavoritesDialog=({onClose}:{onClose:()=>void})=>{
+            const items=useFavorites(s=>s.items), sessions=useChatStore(s=>s.sessions)
+            const [query,setQuery]=useState(''),[notice,setNotice]=useState(''),[busy,setBusy]=useState(false)
+            const input=useRef<HTMLInputElement>(null),groups=new Map<string,Favorite[]>()
+            for(const item of items){const title=sessions.find(s=>s.id===item.sessionId)?.title||item.title;if(!(title+'\n'+item.text).toLowerCase().includes(query.toLowerCase()))continue;const group=groups.get(item.sessionId)??[];group.push(item);groups.set(item.sessionId,group)}
+            const jump=async(item:Favorite)=>{setBusy(true);setNotice('');try{await openFavoriteAt(item.sessionId,item.messageId);onClose()}catch(e){setNotice(e instanceof Error?e.message:'无法跳转')}finally{setBusy(false)}}
+            const actions={display:'flex',flexWrap:'wrap' as const,gap:8,paddingTop:8}
+            return <Modal title="回复收藏夹" closable motion="sheet" onClose={onClose}>
+              <div data-no-sheet-drag style={{display:'grid',gap:14,maxHeight:'65dvh',overflowY:'auto'}}>
+                <input type="search" aria-label="搜索收藏" placeholder="搜索对话名称或回复内容" value={query} onChange={e=>setQuery(e.target.value)} style={{boxSizing:'border-box',width:'100%',border:'1px solid var(--dsw-alias-border-l2)',borderRadius:8,padding:10,background:'var(--dsw-alias-bg-base)',color:'var(--dsw-alias-label-primary)'}}/>
+                <small>按原会话分组，共 {items.length} 条。收藏仅存本机，不发送给 API。</small>
+                <div style={actions}><Button size="s" variant="outlined" onClick={()=>{void saveFile(new File([exportFavorites()],'white-favorites.json',{type:'application/json'})).catch(()=>setNotice('导出失败'))}}>导出收藏</Button><Button size="s" variant="outlined" onClick={()=>input.current?.click()}>导入收藏</Button><input ref={input} type="file" accept=".json,application/json" hidden onChange={e=>{const f=e.target.files?.[0];e.target.value='';if(f)void f.text().then(raw=>{importFavorites(raw);setNotice('收藏已合并')}).catch(e=>setNotice(e instanceof Error?e.message:'导入失败'))}}/></div>
+                {notice&&<small role="status">{notice}</small>}
+                {!groups.size&&<p>没有匹配的收藏。在 AI 回复下方点击 ☆ 添加。</p>}
+                {[...groups].map(([id,group])=><section key={id} style={{borderTop:'1px solid var(--dsw-alias-border-l2)',paddingTop:12}}><strong>{sessions.find(s=>s.id===id)?.title||group[0]!.title} · {group.length} 条</strong>{!sessions.some(s=>s.id===id)&&<p><small>原会话不在当前设备，仍可查看收藏内容。</small></p>}{group.map(item=><article key={item.messageId} style={{padding:'12px 0'}}><small>{new Date(item.savedAt).toLocaleString()}</small><details><summary style={{cursor:'pointer',overflowWrap:'anywhere'}}>{item.text.slice(0,80)}{item.text.length>80?'…':''}</summary><div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',padding:'8px 0'}}>{item.text}</div></details><div style={actions}><Button size="s" variant="outlined" disabled={busy||!sessions.some(s=>s.id===id)} onClick={()=>{void jump(item)}}>跳转到原对话</Button><Button size="s" variant="outlined" onClick={()=>{if(window.confirm('取消收藏？不会删除原回复。'))try{removeFavorite(id,item.messageId)}catch{setNotice('保存失败')}}}>取消收藏</Button></div></article>)}</section>)}
+              </div>
+            </Modal>
+          }
+          ''')
+          a='src/components/messages/AssistantMessage.tsx'
+          edit(a,"import { useTranslate } from '../../i18n/index.js'", "import { useTranslate } from '../../i18n/index.js'\nimport { useFavorites, toggleFavorite } from '../../services/favorites.js'\nimport { showToast } from '../base/toastState.js'")
+          edit(a,'  const copyText = responseText || notice?.text','  const favorited = useFavorites(s=>s.items.some(x=>x.sessionId===sessionId&&x.messageId===message.id))\n  const copyText = responseText || notice?.text')
+          edit(a,'            {copyText ? <CopyButton text={copyText} /> : null}', '''            {copyText ? <CopyButton text={copyText} /> : null}
+                      {responseText && !refused && (message.status === 'done' || message.status === 'stopped') ? <IconButton icon={<span aria-hidden="true" style={{fontSize:18,lineHeight:1,color:favorited?'#d69b31':undefined}}>{favorited?'★':'☆'}</span>} tooltip={favorited?'取消收藏':'收藏回复'} tooltipPlacement="bottom" aria-label={favorited?'取消收藏':'收藏回复'} onClick={()=>{try{const title=useChatStore.getState().sessions.find(s=>s.id===sessionId)?.title||'未命名对话';showToast(toggleFavorite(sessionId,message.id,title,responseText)?'已收藏回复':'已取消收藏')}catch{showToast('收藏保存失败，请检查本机存储空间')}}}/> : null}''')
+          s='src/components/session/SessionView.tsx'
+          edit(s,"import { ContextPanel } from './ContextPanel.js'", "import { ContextPanel } from './ContextPanel.js'\nimport { FavoritesDialog } from './FavoritesDialog.js'")
+          edit(s,'  const [contextOpen, setContextOpen] = useState(false)','  const [contextOpen, setContextOpen] = useState(false)\n  const [favoritesOpen, setFavoritesOpen] = useState(false)')
+          edit(s,'<MobileHeader title={title} onContext={() => setContextOpen(true)} />','<MobileHeader title={title} onContext={() => setContextOpen(true)} onFavorites={() => setFavoritesOpen(true)} />')
+          edit(s,"            {t('contextManagerButton')}\n          </button>","            {t('contextManagerButton')}\n          </button>\n          <button className={styles.contextButton} style={{marginLeft:8}} type=\"button\" onClick={()=>setFavoritesOpen(true)}><span aria-hidden=\"true\">☆</span> 我的收藏</button>")
+          edit(s,'      {contextOpen && (','      {favoritesOpen && <FavoritesDialog onClose={()=>setFavoritesOpen(false)} />}\n      {contextOpen && (')
+          m='src/components/session/MobileHeader.tsx'
+          edit(m,'  onContext,\n}: {','  onContext,\n  onFavorites,\n}: {')
+          edit(m,'  onContext?: () => void','  onContext?: () => void\n  onFavorites?: () => void')
+          edit(m,'          <IconButton\n            size="xl"\n            tone="primary"\n            icon={<IconNewChatOutline20 />}','          {onFavorites ? <IconButton size="xl" tone="primary" icon={<span aria-hidden="true" style={{fontSize:22,lineHeight:1}}>☆</span>} aria-label="我的收藏" onClick={onFavorites}/> : null}\n          <IconButton\n            size="xl"\n            tone="primary"\n            icon={<IconNewChatOutline20 />}')
+          
+          
+          # WHITE MIN: retain the original signature artwork and the original animation.
+          # The suffix is rendered separately, with the same writing mask and handoff.
+          html='src/index.html'
+          edit(html,'content="WHITE"','content="WHITE Min"')
+          edit(html,'<title>WHITE</title>','<title>WHITE Min</title>')
+          edit(html,'        height: 79px;\n        margin: -40px 0 0 -100px;','        height: 107.56px;\n        margin: -54px 0 0 -100px;')
+          edit(html,'        height: 100%;\n        -webkit-user-drag: none;','        height: 73.14%;\n        -webkit-user-drag: none;')
+          edit(html,'      #white-splash .ink {', '''      #white-splash .min-label {
+                  position: absolute;
+                  right: 5%;
+                  bottom: 4%;
+                  font: italic 600 20px/1.1 system-ui, sans-serif;
+                  letter-spacing: 0.08em;
+                  color: #a7baff;
+                  text-shadow: 0 0 12px rgba(121, 148, 255, 0.45);
+                  animation: white-min-reveal 440ms ease 700ms both;
+                }
+                #white-splash.light .min-label { color: #526bb6; }
+                #white-splash.handoff .min-label { opacity: 1; animation: none; }
+                @keyframes white-min-reveal {
+                  from { opacity: 0; clip-path: inset(0 100% 0 0); }
+                  to { opacity: 1; clip-path: inset(0 0 0 0); }
+                }
+                @media (prefers-reduced-motion: reduce) {
+                  #white-splash .min-label { animation: none; }
+                }
+                #white-splash .ink {''')
+          edit(html,'        <img class="ink" src="icons/signature.png" alt="" />','        <img class="ink" src="icons/signature.png" alt="" />\n        <span class="min-label">Min</span>')
+          # Keep the original signature graphic on the welcome screen and sidebar; add only the name suffix.
+          sig='src/components/base/Signature.tsx'
+          edit(sig,'    aria-label={alt}','    aria-label={`${alt} Min`}')
+          edit(sig,'    <img className={styles.ink} src={SOURCES[variant]} alt="" draggable={false} />','    <img className={styles.ink} src={SOURCES[variant]} alt="" draggable={false} />\n    <span className={styles.minLabel} aria-hidden="true">Min</span>')
+          sigcss='src/components/base/Signature.module.css'
+          edit(sigcss,'/* 签名图片宽高比 900:354 */\n  height: calc(var(--sig-width) * 354 / 900);','/* 原版签名图片不变；额外一行仅用于 Min 标识 */\n  height: calc(var(--sig-width) * 484 / 900);')
+          edit(sigcss,'  height: 100%;\n  -webkit-user-drag: none;','  height: 73.14%;\n  -webkit-user-drag: none;')
+          p=root/sigcss
+          p.write_text(p.read_text()+'''\n/* Min branding only, no Pro UI or assets. */
+          .minLabel {
+            position: absolute;
+            right: 5%;
+            bottom: 4%;
+            font: italic 600 calc(var(--sig-width) / 10)/1.1 system-ui, sans-serif;
+            letter-spacing: 0.08em;
+            color: #a7baff;
+            text-shadow: 0 0 calc(var(--sig-width) * .06) rgba(121,148,255,.45);
+          }
+          :global(body:not([data-ds-dark-theme])) .minLabel { color: #526bb6; }
+          .write .minLabel { animation: min-reveal 600ms ease 1.35s both; }
+          @keyframes min-reveal {
+            from { opacity: 0; clip-path: inset(0 100% 0 0); }
+            to { opacity: 1; clip-path: inset(0 0 0 0); }
+          }
+          @media (prefers-reduced-motion: reduce) { .write .minLabel { animation: none; } }
+          ''')
+          # Original CSS module declarations are normally generated; if an existing declaration
+          # is present, add the new class without changing the original type structure.
+          p=root/'src/components/base/Signature.module.css.d.ts'
+          if p.exists():
+              s=p.read_text()
+              if 'minLabel' not in s:
+                  import re
+                  s,n=re.subn(r'(^\s*(?:readonly\s+)?[\'\"]?ink[\'\"]?\s*:\s*string;?[^\S\n]*$)',lambda m:m.group(0)+'\n'+m.group(0).replace('ink','minLabel'),s,count=1,flags=re.M)
+                  if not n: raise RuntimeError('Unexpected signature CSS declaration')
+                  p.write_text(s)
+          manifest='public/manifest.webmanifest'
+          edit(manifest,'"name": "WHITE"','"name": "WHITE Min"')
+          edit(manifest,'"short_name": "WHITE"','"short_name": "WHITE Min"')
+          edit('public/sw.js',"const PREFIX = 'white-pwa-'","const PREFIX = 'white-min-pwa-'")
+          print('Applied context estimate, reply favorites and Min branding to pinned original WHITE.')
+          PY_PATCH
+          python /tmp/white-patch.py base
+          git -C base status --short
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+          package_json_file: base/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: base/pnpm-lock.yaml
+      - name: Install dependencies
+        working-directory: base
+        run: pnpm install --frozen-lockfile
+      - name: Build
+        working-directory: base
+        run: pnpm build
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: base/dist
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
