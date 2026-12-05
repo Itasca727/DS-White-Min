@@ -465,6 +465,254 @@ jobs:
           edit('public/sw.js',"const CACHE = PREFIX + 'v96'","const CACHE = PREFIX + 'min-v2'")
           edit('public/sw.js',"  './icons/icon-192.png',\n  './icons/icon-512.png',\n  './icons/apple-touch-icon.png',", "  './icons/icon-min-192.png',\n  './icons/icon-min-512.png',\n  './icons/apple-touch-icon-min.png',\n  './icons/icon-min.svg',\n  './icons/signature-min.svg',\n  './icons/signature.png',\n  './manifest.webmanifest?v=min2',")
           print('WHITE Min branding v2 applied; context and favorites unchanged.')
+
+          # WHITE Min V3: read-only context accounting; keep original compression and request semantics.
+          edit('src/services/chat/types.ts','  usage?: MessageUsage\n','  usage?: MessageUsage\n  /** 导入归档的累计上下文用量（含输出，非计费明细）。 */\n  archivedContextTokens?: number\n')
+          edit('src/services/chat/history/toLocal.ts','    model: null,\n', '''    model: null,
+              ...(Number.isSafeInteger(message.accumulated_token_usage) && message.accumulated_token_usage > 0
+                ? { archivedContextTokens: message.accumulated_token_usage } : {}),
+          ''')
+          edit('src/services/chat/history/toArchive.ts','const contextTokens = ({ usage }: AssistantMessage) =>','const contextTokens = ({ usage, archivedContextTokens }: AssistantMessage) =>')
+          edit('src/services/chat/history/toArchive.ts','      usage.output_tokens\n    : 0','      usage.output_tokens\n    : Number.isSafeInteger(archivedContextTokens) && (archivedContextTokens ?? 0) > 0 ? archivedContextTokens! : 0')
+
+          # Keep V2 estimator weights for compatibility with old calibration samples. Raise cold-start
+          # planning margins instead of baking in a multiplier from a single conversation.
+          p=root/'src/services/api/contextEstimate.ts'
+          s=p.read_text()
+          s=s.replace("  const byId = new Map(files.map(f => [f.serverId, f]))", "  const byId = new Map(files.map(f => [f.serverId, f]))\n  let pending = 0\n  const opaqueKeys: string[] = []")
+          s=s.replace("else if (b.type === 'image') { images++; opaque += 1024 }", "else if (b.type === 'image') { images++; opaque += 1024; opaqueKeys.push('i:'+fingerprint(b.source.file_id)); if (b.source.file_id.startsWith('preview:')) pending++ }")
+          s=s.replace("else if (b.type === 'document') { documents++; unknown++; opaque += documentAllowance(byId.get(b.source.file_id)) }", "else if (b.type === 'document') { documents++; unknown++; opaque += documentAllowance(byId.get(b.source.file_id)); opaqueKeys.push('d:'+fingerprint(b.source.file_id)); if (b.source.file_id.startsWith('preview:')) pending++ }")
+          s=s.replace("webpages++; unknown++; opaque += Math.max(8192, Math.ceil((b.signature?.length ?? 0) * .75 / 2))", "webpages++; unknown++; opaque += Math.max(8192, Math.ceil((b.signature?.length ?? 0) * .75 / 2)); opaqueKeys.push('w:'+fingerprint(b.signature || b.tool_use_id))")
+          s=s.replace("else { unknown++; opaque += 8192 }", "else { unknown++; opaque += 8192; opaqueKeys.push('u:'+fingerprint(JSON.stringify(b))) }")
+          s=s.replace("unknown, group, title:", "unknown, pending, opaqueKey: opaqueKeys.sort().join(','), textClass, group, title:")
+          s=s[:s.index('type Sample =')]+r'''export type Budget = ReturnType<typeof measure>
+          // A local comparison hint, not a cryptographic identity. Do not persist message text or file IDs.
+          export const fingerprint = (value: string) => {
+            let a = 2166136261, b = 0x9e3779b9
+            for (let i=0;i<value.length;i++) { const c=value.charCodeAt(i); a=Math.imul(a^c,16777619); b=Math.imul(b^c,2246822519) }
+            return `${value.length}:${a>>>0}:${b>>>0}`
+          }
+          export const contextShape = (manual: number, compacted: readonly string[], excluded: readonly string[]) =>
+            JSON.stringify([Math.max(0,manual), fingerprint(JSON.stringify(compacted)), fingerprint(JSON.stringify([...excluded].sort()))])
+          export const RAW_SHAPE = contextShape(0,[],[])
+          const KEY = 'white:min:context-estimate-samples:v2'
+          const OLD_KEY = 'white:min:context-estimate-samples:v1'
+          const finite = (x: unknown): x is number => typeof x==='number' && Number.isFinite(x) && x>=0
+          const validFactor = (x: unknown): x is number => finite(x) && x>=.25 && x<=4
+          const median = (values: number[]) => { const s=[...values].sort((a,b)=>a-b);return s.length?(s[Math.floor((s.length-1)/2)]!+s[Math.ceil((s.length-1)/2)]!)/2:1 }
+          export const inputCount = (usage?: MessageUsage) => {
+            if (!usage) return undefined
+            const counts=[usage.input_tokens,usage.cache_creation_input_tokens,usage.cache_read_input_tokens]
+            return counts.every(finite)?counts.reduce((a,b)=>a+b,0):undefined
+          }
+          type Sample = { scope:string; group:string; shape:string; replyId:string; visible:number; opaque:number; opaqueKey:string; actual:number; at:number }
+          type Legacy = {scope:string;group:string;factor:number}
+          const load = <T>(key:string, valid:(x:any)=>x is T):T[] => { try {const x=JSON.parse(localStorage.getItem(key)||'[]');return Array.isArray(x)?x.filter(valid):[]}catch{return []} }
+          const samples = () => load<Sample>(KEY,(x):x is Sample=>!!x&&['scope','group','shape','replyId','opaqueKey'].every(k=>typeof x[k]==='string')&&['visible','opaque','actual','at'].every(k=>finite(x[k]))&&x.visible>=256&&x.actual>0)
+          const legacy = () => load<Legacy>(OLD_KEY,(x):x is Legacy=>!!x&&typeof x.scope==='string'&&typeof x.group==='string'&&validFactor(x.factor))
+          // Only a completed normal request with message_start evidence is a measured sample.
+          // First-step input, not cumulative tool billing. No extra API requests.
+          export const recordEstimate = (scope:string, body:CreateMessageRequest, usage:MessageUsage|undefined, shape:string, replyId:string, files:FileAttachment[]=[]) => {
+            try {
+              const b=measure(body,files),actual=inputCount(usage)
+              if (b.title||b.visible<256||!actual||actual>10_000_000||(!b.opaque&&!validFactor(actual/b.visible))) return
+              const row:Sample={scope,group:b.group,shape,replyId,visible:b.visible,opaque:b.opaque,opaqueKey:b.opaqueKey,actual,at:Date.now()}
+              localStorage.setItem(KEY,JSON.stringify([row,...samples().filter(x=>x.scope!==scope||x.replyId!==replyId)].slice(0,300)))
+            } catch { /* Estimation must never interrupt a chat. */ }
+          }
+          export type Reference = {factor:number; source:'archive'|'previous'; tokens:number}
+          export type EstimateSource = 'measured'|'transferred'|'legacy'|'archive'|'previous'|'heuristic'
+          export const assess = (b:Budget,scope:string,shape=RAW_SHAPE,visibleIds:ReadonlySet<string>=new Set(),reference?:Reference) => {
+            const rows=samples().filter(x=>x.scope===scope&&x.group===b.group&&visibleIds.has(x.replyId))
+            const clean=rows.filter(x=>!x.opaque&&validFactor(x.actual/x.visible))
+            const exact=clean.filter(x=>x.shape===shape)
+            // Prefer samples near the present request size; all transfers are ratios, never absolute previous totals.
+            const nearby=exact.filter(x=>x.visible>=b.visible*.4&&x.visible<=b.visible*2.5)
+            const same=nearby.length?nearby:exact
+            const transferable=clean.filter(x=>x.shape!==shape)
+            const selected=(same.length?same:transferable).slice(0,12)
+            const factors=selected.map(x=>x.actual/x.visible)
+            const old=legacy().filter(x=>x.scope===scope&&x.group===b.group).slice(0,12).map(x=>x.factor)
+            let source:EstimateSource='heuristic', factor=b.textClass==='han'?1.25:1.10, evidence:number[]=[]
+            if (factors.length) {source=same.length?'measured':'transferred';evidence=factors;factor=median(factors)}
+            else if(old.length){source='legacy';evidence=old;factor=median(old)}
+            else if(reference&&validFactor(reference.factor)){source=reference.source;factor=reference.factor}
+            const calibrated=source==='measured'&&same.length>=3&&nearby.length>=3
+            const highFactor=Math.max(calibrated?1.10:1.25, factor*(calibrated?1.10:source==='heuristic'?1.25:1.20), ...evidence)
+            let opaqueEstimate=b.opaque,opaqueHigh=Math.ceil(b.opaque*1.25)
+            // Only transfer opaque residuals when the identical set of opaque inputs is still present.
+            // Never subtract a previous full-input total after a cut; removed files cannot leak into the new estimate.
+            const matches=b.opaqueKey?rows.filter(x=>x.opaqueKey===b.opaqueKey&&x.opaque>0).slice(0,6):[]
+            if(matches.length){
+              const residuals=matches.map(x=>Math.max(0,x.actual-x.visible*factor))
+              opaqueEstimate=Math.max(b.images*1024,Math.ceil(median(residuals)))
+              opaqueHigh=Math.max(opaqueHigh,opaqueEstimate,Math.ceil(Math.max(...residuals)*1.25))
+            }
+            const estimated=Math.ceil(b.visible*factor+opaqueEstimate)
+            const high=Math.max(estimated,Math.ceil(b.visible*highFactor+opaqueHigh))
+            return {estimated,high,remaining:Math.max(0,WINDOW-RESERVE-high),factor,samples:evidence.length,calibrated,source,opaqueEstimate,opaqueHigh,opaqueMatches:matches.length}
+          }
+          // Official archives contain cumulative context usage, not a breakdown of billing or first-inference input.
+          // Use it only as a proportional hint after reconstructing the old full request and estimated output.
+          export const makeReference = (tokens:number|undefined,visible:number,source:Reference['source']):Reference|undefined => {
+            if(!finite(tokens)||tokens<=0||visible<256) return undefined
+            const factor=tokens/visible
+            return validFactor(factor)?{factor,source,tokens}:undefined
+          }
+          export const riskParts = (high:number) => {
+            const used=Math.min(WINDOW,Math.max(0,high)),reserve=Math.min(RESERVE,WINDOW-used),remaining=Math.max(0,WINDOW-used-reserve)
+            return {used,reserve,remaining,ratio:(high+RESERVE)/WINDOW}
+          }
+          '''
+          p.write_text(s)
+          # Store samples against the actual request shape and reply. No alteration to original request body.
+          edit(store,"import { recordEstimate } from '../api/contextEstimate.js'", "import { contextShape, recordEstimate } from '../api/contextEstimate.js'")
+          edit(store,"          if (event.type === 'message_stop' && !controller.signal.aborted && reply.stopReason !== 'refusal') recordEstimate(sessionId, requestBody, firstUsage)",'''          if (event.type === 'message_stop' && !controller.signal.aborted && reply.stopReason !== 'refusal' && !prepared.prefix) {
+                      const current = getSession(sessionId)
+                      const covered = compactionText ? validCompaction(current, prepared.history)?.msgIds ?? [] : []
+                      recordEstimate(sessionId, requestBody, firstUsage, contextShape(current?.contextCompress ?? 0, covered, current?.contextExcluded ?? []), reply.id, [...prepared.history.flatMap(m=>m.role==='user'?m.files:[]), ...prepared.question.files])
+                    }''')
+          # Snapshot the request shape before the stream, rather than reading mutable settings at completion.
+          edit(store,"        const events = streamMessage(useSettings.getState().apiKey ?? '', requestBody, controller.signal)",'''        const estimateSession = getSession(sessionId)
+                  const estimateShape = contextShape(estimateSession?.contextCompress ?? 0, compactionText ? validCompaction(estimateSession, prepared.history)?.msgIds ?? [] : [], estimateSession?.contextExcluded ?? [])
+                  const events = streamMessage(useSettings.getState().apiKey ?? '', requestBody, controller.signal)''')
+          edit(store,"            const current = getSession(sessionId)\n            const covered = compactionText ? validCompaction(current, prepared.history)?.msgIds ?? [] : []\n            recordEstimate(sessionId, requestBody, firstUsage, contextShape(current?.contextCompress ?? 0, covered, current?.contextExcluded ?? []), reply.id,", "            recordEstimate(sessionId, requestBody, firstUsage, estimateShape, reply.id,")
+
+          # Same real request builder for preview, including original compression/exclusion rules. No sending.
+          p=root/'src/components/session/ContextEstimate.tsx'
+          p.write_text(r'''import { useMemo } from 'react'
+          import { assess, contextShape, estimateTextTokens, inputCount, makeReference, measure, riskParts, RAW_SHAPE, RESERVE, WINDOW, type Reference } from '../../services/api/contextEstimate.js'
+          import type { CreateMessageRequest } from '../../services/api/types.js'
+          import { getVisibleMessages } from '../../services/chat/branches.js'
+          import { buildRequestMessages } from '../../services/chat/context.js'
+          import { validCompaction, withoutCompacted, compactionSystem } from '../../services/chat/compaction.js'
+          import { getContextRounds } from '../../services/chat/reply.js'
+          import { EMPTY_DRAFT, useDrafts } from '../../services/chat/drafts.js'
+          import { createLatestReminder } from '../../services/chat/latestReminder.js'
+          import { MODEL, SYSTEM_PROMPT, SAFETY_CHECK, serverTools } from '../../services/chat/store.js'
+          import type { FileAttachment, Message, Session, UserMessage } from '../../services/chat/types.js'
+          import { useSettings } from '../../services/settings.js'
+          import styles from './ContextPanel.module.css'
+          const fmt=(n:number)=>Math.round(n).toLocaleString('en-US')
+          const percent=(n:number)=>`${(n/WINDOW*100).toFixed(1)}%`
+          const allFiles=(history:Message[], question:UserMessage)=>[...history.flatMap(m=>m.role==='user'?m.files:[]),...question.files]
+          // A missing serverId with a known local MIME may be uploaded by prepareFiles on send.
+          // Include it as a *possible* opaque input; missing archive originals (empty MIME) stay omitted.
+          const previewHistory=(path:Message[], historical=false):Message[]=>path.map(m=>m.role==='user'&&m.files.some(f=>!f.serverId&&!f.unsupported&&(historical||f.mimeType))?{...m,files:m.files.map(f=>!f.serverId&&!f.unsupported&&(historical||f.mimeType)?{...f,serverId:'preview:'+f.id}:f)}:m)
+          const bodyFor=(history:Message[],question:UserMessage,session:Session,thinking:boolean,search:boolean,reminder:string|undefined,compactionText=''):CreateMessageRequest=>{
+            const built=buildRequestMessages(history,question,undefined,thinking,reminder,session)
+            return {model:MODEL,system:[SYSTEM_PROMPT,compactionText,built.system].filter(Boolean).join('\n\n'),messages:built.messages,thinking:{type:thinking?'enabled':'disabled'},tools:serverTools(search),safety_check:SAFETY_CHECK}
+          }
+          // Reconstruct a prior uncut request from the selected path; skip ambiguous tool/attachment evidence.
+          // Never call the official accumulated number a measured next-request input.
+          const historyReference=(path:Message[],session:Session,shape:string):Reference|undefined=>{
+            const rounds=getContextRounds(path)
+            const raw={...session,contextCompress:0,contextExcluded:[]}
+            const last=rounds.at(-1)
+            const candidates=rounds.slice(-12).reverse()
+            for(const [user,reply] of candidates){
+              if(reply.status!=='done'||reply.stopReason==='refusal'||reply.blocks.some(b=>b.type!=='text'&&b.type!=='thinking'))continue
+              const archived=reply.archivedContextTokens
+              const previous=shape===RAW_SHAPE&&!session.compaction&&last?.[1].id===reply.id&&reply.usage&&!reply.usage.server_tool_use?inputCount(reply.usage):undefined
+              if(!archived&&!previous)continue
+              // A V2 historical usage has no request-shape snapshot. Accept it only as a weak raw reference.
+              const at=path.findIndex(m=>m.id===user.id)
+              if(at<0)continue
+              // Imported attachments may have been present in the original request even if no original remains here.
+              const history=previewHistory(path.slice(0,at),Boolean(archived))
+              const question=previewHistory([user],Boolean(archived))[0] as UserMessage
+              const body=bodyFor(history,question,raw,reply.thinking??false,reply.search??false,reply.latestReminder)
+              const b=measure(body,allFiles(history,question))
+              if(previous&&reply.model===MODEL&&!b.opaque){const r=makeReference(previous,b.visible,'previous');if(r)return r}
+              // If uncertain inputs dominate, the archive total cannot reliably calibrate text.
+              if(archived&&b.opaque<=archived*.20){
+                const output=reply.blocks.reduce((sum,block)=>sum+(block.type==='text'?estimateTextTokens(block.text):block.type==='thinking'?estimateTextTokens(block.thinking):0),0)
+                const r=makeReference(archived-b.opaque,b.visible+output,'archive')
+                if(r)return {...r,tokens:archived}
+              }
+            }
+            return undefined
+          }
+          export const useContextEstimate=(session:Session)=>{
+            const settings=useSettings()
+            const draft=useDrafts(s=>s.drafts.get(session.id)??EMPTY_DRAFT)
+            const path=useMemo(()=>getVisibleMessages(session),[session])
+            const compaction=useMemo(()=>settings.autoCompact?validCompaction(session,path):undefined,[session,path,settings.autoCompact])
+            const shape=useMemo(()=>contextShape(session.contextCompress??0,compaction?.msgIds??[],session.contextExcluded??[]),[session,compaction])
+            const history=useMemo(()=>previewHistory(withoutCompacted(path,compaction)),[path,compaction])
+            const reference=useMemo(()=>historyReference(path,session,shape),[path,session,shape])
+            return useMemo(()=>{
+              const files:FileAttachment[]=draft.attachments.map(a=>({id:a.id,serverId:'preview:'+a.id,name:a.file.name,size:a.file.size,mimeType:a.file.type,isImage:a.isImage}))
+              const question:UserMessage={id:'preview',role:'user',createdAt:Date.now(),content:draft.text.trim(),files}
+              const reminder=createLatestReminder(settings),summary=compactionSystem(compaction)
+              const body=bodyFor(history,question,session,settings.thinking,settings.search,reminder,summary)
+              const budget=measure(body,allFiles(history,question))
+              const ids=new Set(path.filter(m=>m.role==='assistant').map(m=>m.id))
+              const estimate=assess(budget,session.id,shape,ids,reference)
+              const last=[...path].reverse().find(m=>m.role==='assistant'&&m.status==='done'&&m.usage)
+              const imported=[...path].reverse().find(m=>m.role==='assistant'&&m.status==='done'&&Number.isSafeInteger(m.archivedContextTokens)&&(m.archivedContextTokens??0)>0)
+              const archived=imported?.role==='assistant'?imported.archivedContextTokens:undefined
+              const usage=last?.role==='assistant'?last.usage:undefined
+              // For the original compression card, compare the same next request with and without manual compression.
+              // Use the same text calibration for both; retain the real original summary builder.
+              let manualPreview:{before:number;after:number}|undefined
+              if((session.contextCompress??0)>0){
+                const uncut=measure(bodyFor(history,question,{...session,contextCompress:0},settings.thinking,settings.search,reminder,summary),allFiles(history,question))
+                const delta=Math.round((uncut.visible-budget.visible)*estimate.factor+uncut.opaque-budget.opaque)
+                manualPreview={before:Math.max(0,estimate.estimated+delta),after:estimate.estimated}
+              }
+              return {budget,estimate,usage,archived,manualPreview,reference}
+            },[session,draft,settings,path,compaction,shape,history,reference])
+          }
+          const sourceLabels={measured:'本分支实测样本',transferred:'其他压缩状态的比例参考',legacy:'V2 实测比例参考',archive:'导入历史累计用量参考',previous:'旧请求用量参考',heuristic:'本地初始估算'} as const
+          export const ContextEstimate=({data,included,compressed,excluded}:{data:ReturnType<typeof useContextEstimate>;included:number;compressed:number;excluded:number})=>{
+            const {budget:b,estimate:e,usage,archived,reference}=data
+            const actual=inputCount(usage),ratio=e.estimated/WINDOW,risk=riskParts(e.high)
+            const level=risk.ratio>=1?'danger':risk.ratio>=.8?'warn':'normal'
+            const inputLevel=ratio>=.9?'danger':ratio>.7?'warn':'normal'
+            const meterClass=(l:'danger'|'warn'|'normal')=>styles.meterFill+' '+styles['meter_'+l as 'meter_normal'|'meter_warn'|'meter_danger']
+            const metric=(label:string,value:string|number)=><div key={label} style={{display:'flex',justifyContent:'space-between',gap:12,padding:'4px 0'}}><span>{label}</span><strong>{value}</strong></div>
+            return <section className={styles.card}>
+              <div className={styles.label}>下一轮输入预估 · {e.calibrated?'已校准':e.source==='heuristic'?'未校准':'参考校准'}</div>
+              <div className={styles.big}><span className={styles.bigNumber}>{fmt(e.estimated)}</span><span className={styles.bigUnit}>tokens</span></div>
+              <div className={styles.meter} role="progressbar" aria-label="下一轮输入预估" aria-valuemin={0} aria-valuemax={WINDOW} aria-valuenow={Math.min(WINDOW,e.estimated)}><div className={meterClass(inputLevel)} style={{width:`${Math.min(100,Math.max(0,ratio*100))}%`}}/></div>
+              <div className={styles.meterLegend}><span>已用 {percent(e.estimated)}</span><span>1M</span></div>
+              <div className={styles.tags}><span className={styles.tag}>原文 {Math.max(0,included-compressed)} 轮</span><span className={styles.tag}>压缩 {compressed} 轮</span><span className={styles.tag}>排除 {excluded} 轮</span></div>
+              <div className={styles.divider}/>
+              <div className={styles.label}>上次真实请求（累计计费）</div>
+              {metric('计费输入',actual===undefined?'—':fmt(actual))}{metric('缓存命中',usage?fmt(usage.cache_read_input_tokens):'—')}{metric('命中率',usage&&actual?`${(usage.cache_read_input_tokens/actual*100).toFixed(1)}%`:'—')}
+              {archived!==undefined&&<><div className={styles.divider}/><div className={styles.label}>导入历史参考（非 API 计费）</div>{metric('累计上下文（含输出）',fmt(archived))}</>}
+              <div className={styles.divider}/><div className={styles.label}>窗口风险 · {level==='danger'?'接近上限':level==='warn'?'注意':'正常'}</div>
+              <div className={styles.meterLegend}><strong style={{fontSize:20,color:'var(--dsw-alias-label-primary)'}}>{(risk.ratio*100).toFixed(1)}%</strong><span>含输出预留 / 1M</span></div>
+              <div className={styles.meter} style={{display:'flex'}} role="progressbar" aria-label="保守输入及输出预留" aria-valuemin={0} aria-valuemax={WINDOW} aria-valuenow={Math.min(WINDOW,e.high+RESERVE)} aria-valuetext={`${(risk.ratio*100).toFixed(1)}%，保守输入 ${fmt(e.high)}，输出预留 ${fmt(RESERVE)}`}>
+                <div className={meterClass(level)} style={{width:percent(risk.used),flexShrink:0,borderRadius:0}}/>
+                <div className={meterClass('normal')} style={{width:percent(risk.reserve),flexShrink:0,borderRadius:0,opacity:.42}}/>
+              </div>
+              <div style={{marginTop:8}}>
+                {([['保守预算',e.high,'input'],['输出预留',RESERVE,'reserve'],['预计剩余',e.remaining,'remaining']] as const).map(([label,n,kind])=><div key={kind} style={{display:'flex',alignItems:'center',gap:8,padding:'4px 0'}}><span aria-hidden="true" className={kind==='remaining'?undefined:meterClass(kind==='input'?level:'normal')} style={{width:9,height:9,borderRadius:3,flexShrink:0,opacity:kind==='reserve'?.42:1,background:kind==='remaining'?'var(--ctx-field)':undefined}}/><span>{label}</span><strong style={{marginLeft:'auto'}}>{fmt(n)}</strong><small style={{minWidth:48,textAlign:'right',color:'var(--dsw-alias-label-tertiary)'}}>{percent(n)}</small></div>)}
+              </div>
+              {risk.ratio>1&&<small role="status" style={{color:'var(--dsw-alias-label-secondary)'}}>保守预算加输出预留已超出窗口约 {fmt(e.high+RESERVE-WINDOW)} tokens。</small>}
+              <details><summary style={{cursor:'pointer',paddingTop:8}}>用量明细</summary>
+                {metric('对话原文（基础估算）',fmt(b.conversation))}{metric('系统 / 摘要（基础估算）',fmt(b.system))}{metric('提醒',fmt(b.reminders))}{metric('工具 / 协议',fmt(b.tools+b.protocol))}{metric('附件 / 网页估算',fmt(e.opaqueEstimate))}{metric('附件 / 网页保守预算',fmt(e.opaqueHigh))}{metric('图片 / 文档 / 网页',`${b.images} / ${b.documents} / ${b.webpages}`)}{b.pending>0&&metric('待补传附件（预估）',b.pending)}{metric('估算依据',sourceLabels[e.source])}{metric('校准样本',e.samples)}{metric('文本系数',e.factor.toFixed(3))}{e.opaqueMatches>0&&metric('不透明输入匹配',e.opaqueMatches)}
+                {reference&&metric('历史比例参考',reference.factor.toFixed(3))}
+                <small>估算只计算当前实际准备发送的内容，压缩和排除的原文不再计入。历史累计用量仅作比例参考，不等同下一轮实际输入；附件、网页和未执行的自动压缩仍有不确定性。输出预留是本地预算策略，不额外发送 API 请求。</small>
+              </details>
+            </section>
+          }
+          '''.strip()+'\n')
+          # Update only the original compression card's displayed estimate, not how summary text is constructed.
+          edit(cp,'import { buildSummary } from "../../services/chat/context.js";\n','')
+          edit(cp,'import { ContextEstimate } from "./ContextEstimate.js";','import { ContextEstimate, useContextEstimate } from "./ContextEstimate.js";')
+          edit(cp,'    const before = manual.reduce((sum, round) => sum + roundTokens(round), 0);\n    const summary = manual.length ? buildSummary(manual) : "";\n    const after = summary ? estimateTokens(`【早期对话摘要】\\n${summary}`) : 0;\n','')
+          edit(cp,'      before,\n      after,\n','')
+          edit(cp,'  const { before, after, manualIds } = stats;','  const { manualIds } = stats;\n  const accounting = useContextEstimate(session);\n  const { before, after } = accounting.manualPreview ?? { before: 0, after: 0 };')
+          edit(cp,'<ContextEstimate session={session} included={stats.includedCount}', '<ContextEstimate data={accounting} included={stats.includedCount}')
+          edit(cp,'                <div className={styles.resultText}>\n','                <div className={styles.resultText}>\n                  <div className={styles.resultSub}>下一轮总输入（压缩前 → 压缩后，预估）</div>\n')
+          # Force only Min's existing PWA cache to update, retaining the V2 icon assets and manifest URLs.
+          edit('public/sw.js',"const CACHE = PREFIX + 'min-v2'","const CACHE = PREFIX + 'min-v3'")
+          print('WHITE Min V3: accounting + archive token preservation + segmented risk meter. Compression algorithms unchanged.')
+
+          add('tests/min-v3-context.test.mjs',"import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { measure, assess, recordEstimate, contextShape, RAW_SHAPE, makeReference, riskParts, WINDOW, RESERVE } from '../src/services/api/contextEstimate.ts'\nconst storage = new Map()\nglobalThis.localStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v))}\nconst reset=()=>storage.clear()\nconst text='这是需要完整保留的聊天原文。'.repeat(1000)\nconst body=(rounds,summary='',images=[])=>({model:'deepseek-flash',system:'该助手为DeepSeek。'+summary,thinking:{type:'disabled'},tools:[{type:'deepseek_read_url',name:'deepseek_read_url'}],safety_check:{level:'high'},messages:[...Array.from({length:rounds},(_,i)=>[{role:'user',content:text+i},{role:'assistant',content:[{type:'text',text:text}]}]).flat(),{role:'user',content:images.length?[{type:'text',text:'你好'},...images.map(file_id=>({type:'image',source:{type:'file',file_id}}))]:'你好'}]})\nconst usage=n=>({input_tokens:Math.round(n*.2),cache_creation_input_tokens:0,cache_read_input_tokens:n-Math.round(n*.2),output_tokens:100})\nconst manual=contextShape(8,[],[])\nconst ids=new Set(['a','b','c','cut'])\ntest('one real sample calibrates provisionally; three similar samples mark calibrated',()=>{reset();const b=body(10),v=measure(b);recordEstimate('s',b,usage(Math.round(v.visible*1.34)),RAW_SHAPE,'a');let e=assess(v,'s',RAW_SHAPE,ids);assert.equal(e.source,'measured');assert.equal(e.calibrated,false);assert.ok(Math.abs(e.estimated-v.visible*1.34)<2);for(const id of ['b','c'])recordEstimate('s',b,usage(Math.round(v.visible*1.34)),RAW_SHAPE,id);e=assess(v,'s',RAW_SHAPE,ids);assert.equal(e.calibrated,true);assert.equal(e.samples,3)})\ntest('cut history is counted only through the remaining request, not the old total; undo restores',()=>{reset();const full=body(10),v=measure(full);recordEstimate('s',full,usage(Math.round(v.visible*1.4)),RAW_SHAPE,'a');const cut=body(2,'早期对话摘要：保留几句原文。'),c=measure(cut);const e=assess(c,'s',manual,ids);assert.equal(e.source,'transferred');assert.ok(e.estimated<v.visible*.35);assert.ok(Math.abs(e.estimated-c.visible*1.4)<2);recordEstimate('s',cut,usage(Math.round(c.visible*1.22)),manual,'cut');const now=assess(c,'s',manual,ids);assert.equal(now.source,'measured');assert.ok(Math.abs(now.estimated-c.visible*1.22)<2);assert.ok(Math.abs(assess(v,'s',RAW_SHAPE,ids).estimated-v.visible*1.4)<2)})\ntest('exclusion shape and branch switch cannot reuse an unrelated absolute count',()=>{reset();const full=body(10),v=measure(full);recordEstimate('s',full,usage(Math.round(v.visible*1.7)),RAW_SHAPE,'a');const c=measure(body(4));const e=assess(c,'s',contextShape(0,[],['excluded']),ids);assert.ok(Math.abs(e.estimated-c.visible*1.7)<2);const other=assess(c,'s',RAW_SHAPE,new Set(['different']));assert.equal(other.source,'heuristic');assert.ok(other.estimated<c.visible*1.7)})\ntest('archive reference is proportional, not billing, and fallback works before sending',()=>{reset();const full=measure(body(10)),c=measure(body(2,'短摘要'));const r=makeReference(Math.round(full.visible*1.38),full.visible,'archive');assert.ok(r);const e=assess(c,'s',manual,ids,r);assert.equal(e.source,'archive');assert.ok(Math.abs(e.estimated-c.visible*1.38)<2);assert.equal(makeReference(0,1000,'archive'),undefined);assert.equal(makeReference(999999,1,'archive'),undefined);assert.equal(assess(c,'s').source,'heuristic')})\ntest('old V2 samples remain readable but do not become a precise measured shape',()=>{reset();const b=measure(body(2));storage.set('white:min:context-estimate-samples:v1',JSON.stringify([{scope:'s',group:b.group,factor:1.3}]));const e=assess(b,'s',manual,ids);assert.equal(e.source,'legacy');assert.equal(e.calibrated,false);assert.ok(Math.abs(e.estimated-b.visible*1.3)<2)})\ntest('opaque evidence is matched by identical inputs; removed image contributes zero',()=>{reset();const b=body(2,'',['id-one']),v=measure(b);recordEstimate('s',b,usage(Math.round(v.visible*1.25+9000)),RAW_SHAPE,'a');const e=assess(v,'s',RAW_SHAPE,ids);assert.equal(e.opaqueMatches,1);assert.ok(e.opaqueEstimate>1024);const clean=assess(measure(body(2)), 's',manual,ids);assert.equal(clean.opaqueMatches,0);assert.equal(clean.opaqueEstimate,0);const different=assess(measure(body(2,'',['id-two'])), 's',manual,ids);assert.equal(different.opaqueMatches,0);assert.equal(different.opaqueEstimate,1024);assert.equal(measure(body(1,'',['preview:local'])).pending,1)})\ntest('risk segments use the 1M window and clip visual overflow without hiding risk',()=>{const r=riskParts(579936);assert.deepEqual([r.used,r.reserve,r.remaining],[579936,96000,324064]);assert.equal(r.used+r.reserve+r.remaining,WINDOW);const over=riskParts(980000);assert.equal(over.reserve,20000);assert.equal(over.remaining,0);assert.ok(over.ratio>1);assert.equal(RESERVE,96000)})\n")
           PY_PATCH
           python /tmp/white-patch.py base
           git -C base status --short
@@ -477,6 +725,9 @@ jobs:
           node-version: 22
           cache: pnpm
           cache-dependency-path: base/pnpm-lock.yaml
+      - name: Test V3 context accounting
+        working-directory: base
+        run: node --experimental-strip-types --test tests/min-v3-context.test.mjs
       - name: Install dependencies
         working-directory: base
         run: pnpm install --frozen-lockfile
