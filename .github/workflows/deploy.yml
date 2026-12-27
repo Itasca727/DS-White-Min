@@ -13,6 +13,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          path: maintenance
+          persist-credentials: false
       - name: Checkout pinned original WHITE
         uses: actions/checkout@v4
         with:
@@ -725,6 +729,8 @@ jobs:
           PY_PATCH
           python /tmp/white-patch.py base
           git -C base status --short
+      - name: Apply pinned dependency updates
+        run: git -C base apply ../maintenance/dependencies.patch
       - uses: pnpm/action-setup@v4
         with:
           version: 10
